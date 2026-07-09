@@ -1,0 +1,1253 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no" />
+<title>筋トレ記録</title>
+
+<!-- iPhoneでホーム画面に追加した時に、Safariのアドレスバー等を消して
+     アプリっぽく全画面表示させるための設定 -->
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="筋トレ記録" />
+<meta name="theme-color" content="#17140F" />
+
+<!-- ホーム画面アイコン(シンプルな単色アイコンをSVGで即席生成) -->
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%2317140F'/%3E%3Ctext x='50' y='62' font-size='46' text-anchor='middle' fill='%23C08A4E' font-family='sans-serif'%3E%E7%AD%8B%3C/text%3E%3C/svg%3E" />
+
+<style>
+  html, body { margin: 0; padding: 0; background: #17140F; overscroll-behavior: none; }
+  #root { min-height: 100vh; }
+</style>
+
+<script type="importmap">
+{
+  "imports": {
+    "react": "https://esm.sh/react@18.3.1",
+    "react-dom/client": "https://esm.sh/react-dom@18.3.1/client",
+    "lucide-react": "https://esm.sh/lucide-react@0.383.0?external=react"
+  }
+}
+</script>
+<script src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-type="module" data-presets="react">
+import React, { useState, useEffect, useRef, useCallback } from "react";
+import { createRoot } from "react-dom/client";
+import { Camera, Calendar, Trash2, Plus, X, Download, Upload, ChevronLeft, List, LayoutGrid, PlusCircle, Check, Loader2, ImageOff } from "lucide-react";
+
+
+/* ============================== 定数・テーマ ============================== */
+
+const COLORS = {
+  bg: "#17140F",
+  bgSoft: "#1E1A14",
+  surface: "#26221B",
+  surfaceAlt: "#2E2A22",
+  line: "#3A342A",
+  text: "#EEE7D9",
+  textMuted: "#A69A85",
+  textFaint: "#786C58",
+  accent: "#C08A4E",
+  accentSoft: "#8A5E2E",
+  danger: "#B2483A",
+};
+
+const BODY_PARTS = [
+  { key: "chest", label: "胸", color: "#C08A4E" },
+  { key: "back", label: "背中", color: "#5B7B8C" },
+  { key: "legs", label: "脚", color: "#6E8B5A" },
+  { key: "shoulders", label: "肩", color: "#B2483A" },
+  { key: "biceps", label: "二頭", color: "#C9A227" },
+  { key: "triceps", label: "三頭", color: "#8C6239" },
+  { key: "forearms", label: "前腕", color: "#4C6B6F" },
+  { key: "abs", label: "腹", color: "#9C4F6E" },
+];
+const PART_MAP = Object.fromEntries(BODY_PARTS.map((p) => [p.key, p]));
+const MAX_PHOTOS_PER_SLOT = 3;
+
+/* ============================== ユーティリティ ============================== */
+
+function uid() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
+}
+function todayISO() {
+  const d = new Date();
+  const off = d.getTimezoneOffset();
+  return new Date(d.getTime() - off * 60000).toISOString().slice(0, 10);
+}
+function formatDateJP(iso) {
+  try {
+    const d = new Date(iso + "T00:00:00");
+    return new Intl.DateTimeFormat("ja-JP", { year: "numeric", month: "long", day: "numeric", weekday: "short" }).format(d);
+  } catch {
+    return iso;
+  }
+}
+function formatDateShort(iso) {
+  try {
+    const d = new Date(iso + "T00:00:00");
+    return new Intl.DateTimeFormat("ja-JP", { month: "short", day: "numeric" }).format(d);
+  } catch {
+    return iso;
+  }
+}
+
+async function loadBitmap(file) {
+  try {
+    return await createImageBitmap(file, { imageOrientation: "from-image" });
+  } catch {
+    return await new Promise((resolve, reject) => {
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      img.onload = () => resolve(img);
+      img.onerror = reject;
+      img.src = url;
+    });
+  }
+}
+
+const ASPECTS = [
+  { key: "1:1", label: "正方形", value: 1 },
+  { key: "4:5", label: "縦長", value: 4 / 5 },
+  { key: "3:2", label: "横長", value: 3 / 2 },
+];
+const CROP_BOX_W = 300;
+
+function cropAndEncode(bitmap, containerW, containerH, displayScale, offset, quality = 0.74, maxLong = 1080) {
+  const dispW = bitmap.width * displayScale;
+  const dispH = bitmap.height * displayScale;
+  const imgLeft = (containerW - dispW) / 2 + offset.x;
+  const imgTop = (containerH - dispH) / 2 + offset.y;
+  let sx = (0 - imgLeft) / displayScale;
+  let sy = (0 - imgTop) / displayScale;
+  let sW = containerW / displayScale;
+  let sH = containerH / displayScale;
+  sx = Math.max(0, Math.min(sx, bitmap.width - sW));
+  sy = Math.max(0, Math.min(sy, bitmap.height - sH));
+  sW = Math.min(sW, bitmap.width - sx);
+  sH = Math.min(sH, bitmap.height - sy);
+
+  let outW, outH;
+  if (containerW >= containerH) {
+    outW = maxLong;
+    outH = Math.round(maxLong * (containerH / containerW));
+  } else {
+    outH = maxLong;
+    outW = Math.round(maxLong * (containerW / containerH));
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(bitmap, sx, sy, sW, sH, 0, 0, outW, outH);
+  return canvas.toDataURL("image/jpeg", quality);
+}
+
+/* ============================== ストレージ層 ==============================
+   写真は entry オブジェクトに直接埋め込み、ブラウザの localStorage に
+   1件1キー(training-log:entry:<id>)で保存する。端末(iPhone本体等)側の
+   永続ストレージAPIは使わず、あくまで「今開いているブラウザ」に保存する。
+   そのため保存先はブラウザ・端末ごとに独立し、別のブラウザや別端末からは
+   見えない点に注意。バックアップの書き出し/読み込みで確実にデータを
+   引き継げるようにする。
+================================================================================ */
+
+const LS_PREFIX = "training-log:entry:";
+
+function hasStorage() {
+  return typeof window !== "undefined" && !!window.localStorage;
+}
+
+async function loadAllEntries() {
+  if (!hasStorage()) return [];
+  const entries = [];
+  try {
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i);
+      if (key && key.startsWith(LS_PREFIX)) {
+        try {
+          const raw = window.localStorage.getItem(key);
+          if (raw) entries.push(JSON.parse(raw));
+        } catch (e) {
+          /* 壊れた記録はスキップ */
+        }
+      }
+    }
+  } catch (e) {
+    console.error("load entries failed:", e);
+    return [];
+  }
+  entries.sort((a, b) => (b.date + b.createdAt).localeCompare(a.date + a.createdAt));
+  return entries;
+}
+
+// 成功したかどうかを boolean で返す(例外を投げず、呼び出し側の保存フローを止めない)
+async function persistEntry(entry) {
+  if (!hasStorage()) return false;
+  try {
+    window.localStorage.setItem(LS_PREFIX + entry.id, JSON.stringify(entry));
+    return true;
+  } catch (e) {
+    console.error("persist entry failed:", e);
+    return false;
+  }
+}
+
+async function persistDeleteEntry(id) {
+  if (!hasStorage()) return false;
+  try {
+    window.localStorage.removeItem(LS_PREFIX + id);
+    return true;
+  } catch (e) {
+    console.error("delete entry failed:", e);
+    return false;
+  }
+}
+
+
+/* ============================== 共通UIパーツ ============================== */
+
+function useFonts() {
+  useEffect(() => {
+    if (document.getElementById("tl-fonts")) return;
+    const link = document.createElement("link");
+    link.id = "tl-fonts";
+    link.rel = "stylesheet";
+    link.href = "https://fonts.googleapis.com/css2?family=Oswald:wght@500;600;700&family=Noto+Sans+JP:wght@400;500;700&display=swap";
+    document.head.appendChild(link);
+  }, []);
+}
+
+function Toast({ toasts }) {
+  return (
+    <div style={{ position: "fixed", top: 12, left: 0, right: 0, display: "flex", flexDirection: "column", alignItems: "center", gap: 8, zIndex: 100, pointerEvents: "none" }}>
+      {toasts.map((t) => (
+        <div
+          key={t.id}
+          style={{
+            background: t.type === "error" ? COLORS.danger : COLORS.surfaceAlt,
+            color: COLORS.text,
+            border: `1px solid ${t.type === "error" ? "#7a2e24" : COLORS.line}`,
+            padding: "8px 16px",
+            borderRadius: 10,
+            fontSize: 13,
+            fontFamily: "'Noto Sans JP', sans-serif",
+            boxShadow: "0 4px 14px rgba(0,0,0,0.4)",
+          }}
+        >
+          {t.msg}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function PhotoThumb({ src, size = 76, onClick, borderColor }) {
+  return (
+    <div
+      onClick={onClick}
+      style={{
+        width: size,
+        height: size,
+        borderRadius: 10,
+        overflow: "hidden",
+        background: COLORS.surfaceAlt,
+        border: `1px solid ${borderColor || COLORS.line}`,
+        flexShrink: 0,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        cursor: onClick ? "pointer" : "default",
+      }}
+    >
+      {src ? <img src={src} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : <ImageOff size={18} color={COLORS.textFaint} />}
+    </div>
+  );
+}
+
+function PartChip({ part, selected, onClick, small }) {
+  return (
+    <button
+      onClick={onClick}
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 6,
+        padding: small ? "5px 10px" : "8px 14px",
+        borderRadius: 999,
+        border: `1.5px solid ${selected ? part.color : COLORS.line}`,
+        background: selected ? part.color + "26" : "transparent",
+        color: selected ? part.color : COLORS.textMuted,
+        fontFamily: "'Noto Sans JP', sans-serif",
+        fontWeight: 500,
+        fontSize: small ? 12 : 14,
+        whiteSpace: "nowrap",
+      }}
+    >
+      <span style={{ width: 7, height: 7, borderRadius: 999, background: part.color, opacity: selected ? 1 : 0.5 }} />
+      {part.label}
+    </button>
+  );
+}
+
+function ConfirmDialog({ title, message, onCancel, onConfirm }) {
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", zIndex: 200, display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
+      <div style={{ background: COLORS.surface, borderRadius: 16, padding: 20, maxWidth: 320, width: "100%", border: `1px solid ${COLORS.line}` }}>
+        <div style={{ fontFamily: "'Noto Sans JP', sans-serif", fontWeight: 700, fontSize: 16, color: COLORS.text, marginBottom: 8 }}>{title}</div>
+        <div style={{ fontFamily: "'Noto Sans JP', sans-serif", fontSize: 13, color: COLORS.textMuted, marginBottom: 18, lineHeight: 1.6 }}>{message}</div>
+        <div style={{ display: "flex", gap: 10 }}>
+          <button onClick={onCancel} style={{ flex: 1, padding: "10px 0", borderRadius: 10, border: `1px solid ${COLORS.line}`, background: "transparent", color: COLORS.textMuted, fontFamily: "'Noto Sans JP', sans-serif" }}>
+            キャンセル
+          </button>
+          <button onClick={onConfirm} style={{ flex: 1, padding: "10px 0", borderRadius: 10, border: "none", background: COLORS.danger, color: "#fff", fontFamily: "'Noto Sans JP', sans-serif", fontWeight: 600 }}>
+            削除する
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================== フォトスロット(フォーム用) ============================== */
+
+function PhotoSlotRow({ label, photos, onAdd, onRemove, accentColor, compressing }) {
+  const inputRef = useRef(null);
+  return (
+    <div style={{ marginBottom: 10 }}>
+      <div style={{ fontSize: 11, color: COLORS.textFaint, fontFamily: "'Noto Sans JP', sans-serif", marginBottom: 6, letterSpacing: 1 }}>{label}</div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        {photos.map((p, i) => (
+          <div key={i} style={{ position: "relative", width: 64, height: 64 }}>
+            <img src={p} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", borderRadius: 8, border: `1px solid ${COLORS.line}` }} />
+            <button
+              onClick={() => onRemove(i)}
+              style={{ position: "absolute", top: -6, right: -6, background: COLORS.danger, borderRadius: 999, width: 20, height: 20, display: "flex", alignItems: "center", justifyContent: "center", border: "none" }}
+            >
+              <X size={12} color="#fff" />
+            </button>
+          </div>
+        ))}
+        {photos.length < MAX_PHOTOS_PER_SLOT && (
+          <button
+            onClick={() => inputRef.current && inputRef.current.click()}
+            disabled={compressing}
+            style={{
+              width: 64,
+              height: 64,
+              borderRadius: 8,
+              border: `1.5px dashed ${accentColor || COLORS.line}`,
+              background: "transparent",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              color: accentColor || COLORS.textFaint,
+            }}
+          >
+            {compressing ? <Loader2 size={18} className="tl-spin" /> : <Camera size={18} />}
+          </button>
+        )}
+        <input
+          ref={inputRef}
+          type="file"
+          accept="image/*"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            if (e.target.files[0]) onAdd(e.target.files[0]);
+            e.target.value = "";
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+/* ============================== トリミングモーダル ============================== */
+
+function CropModal({ file, defaultAspectKey = "4:5", onCancel, onConfirm }) {
+  const [bitmap, setBitmap] = useState(null);
+  const [aspectKey, setAspectKey] = useState(defaultAspectKey);
+  const [zoom, setZoom] = useState(1);
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const [saving, setSaving] = useState(false);
+  const dragState = useRef(null);
+  const boxRef = useRef(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadBitmap(file).then((b) => {
+      if (!cancelled) setBitmap(b);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [file]);
+
+  const aspect = ASPECTS.find((a) => a.key === aspectKey).value;
+  const boxW = CROP_BOX_W;
+  const boxH = Math.round(CROP_BOX_W / aspect);
+
+  const baseScale = bitmap ? Math.max(boxW / bitmap.width, boxH / bitmap.height) : 1;
+  const displayScale = baseScale * zoom;
+
+  const clampOffset = useCallback(
+    (off, scale) => {
+      if (!bitmap) return off;
+      const dispW = bitmap.width * scale;
+      const dispH = bitmap.height * scale;
+      const maxX = Math.max(0, (dispW - boxW) / 2);
+      const maxY = Math.max(0, (dispH - boxH) / 2);
+      return { x: Math.min(maxX, Math.max(-maxX, off.x)), y: Math.min(maxY, Math.max(-maxY, off.y)) };
+    },
+    [bitmap, boxW, boxH]
+  );
+
+  // アスペクト比・ズーム変更時に位置を再クランプ
+  useEffect(() => {
+    setOffset((prev) => clampOffset(prev, displayScale));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aspectKey, zoom, bitmap]);
+
+  const onPointerDown = (e) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragState.current = { startX: e.clientX, startY: e.clientY, startOffset: offset };
+  };
+  const onPointerMove = (e) => {
+    if (!dragState.current) return;
+    const dx = e.clientX - dragState.current.startX;
+    const dy = e.clientY - dragState.current.startY;
+    const next = { x: dragState.current.startOffset.x + dx, y: dragState.current.startOffset.y + dy };
+    setOffset(clampOffset(next, displayScale));
+  };
+  const onPointerUp = (e) => {
+    dragState.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {}
+  };
+
+  const handleConfirm = () => {
+    if (!bitmap) return;
+    setSaving(true);
+    try {
+      const dataURL = cropAndEncode(bitmap, boxW, boxH, displayScale, offset);
+      onConfirm(dataURL);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const dispW = bitmap ? bitmap.width * displayScale : 0;
+  const dispH = bitmap ? bitmap.height * displayScale : 0;
+
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(10,8,5,0.95)", zIndex: 400, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", width: boxW, marginBottom: 14 }}>
+        <button onClick={onCancel} style={{ background: "transparent", border: "none", color: COLORS.textMuted, fontFamily: "'Noto Sans JP', sans-serif", fontSize: 14 }}>
+          キャンセル
+        </button>
+        <button
+          onClick={handleConfirm}
+          disabled={!bitmap || saving}
+          style={{ background: "transparent", border: "none", color: COLORS.accent, fontFamily: "'Noto Sans JP', sans-serif", fontWeight: 700, fontSize: 14, display: "flex", alignItems: "center", gap: 4 }}
+        >
+          {saving ? <Loader2 size={14} className="tl-spin" /> : <Check size={14} />} 決定
+        </button>
+      </div>
+
+      <div
+        ref={boxRef}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        style={{
+          width: boxW,
+          height: boxH,
+          borderRadius: 12,
+          overflow: "hidden",
+          position: "relative",
+          background: COLORS.surfaceAlt,
+          border: `1px solid ${COLORS.line}`,
+          touchAction: "none",
+          cursor: "grab",
+        }}
+      >
+        {!bitmap ? (
+          <div style={{ width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
+            <Loader2 size={22} color={COLORS.textFaint} className="tl-spin" />
+          </div>
+        ) : (
+          <CropCanvas bitmap={bitmap} boxW={boxW} boxH={boxH} dispW={dispW} dispH={dispH} offset={offset} />
+        )}
+      </div>
+
+      <div style={{ display: "flex", gap: 8, marginTop: 16 }}>
+        {ASPECTS.map((a) => (
+          <button
+            key={a.key}
+            onClick={() => setAspectKey(a.key)}
+            style={{
+              padding: "6px 14px",
+              borderRadius: 999,
+              border: `1.5px solid ${aspectKey === a.key ? COLORS.accent : COLORS.line}`,
+              background: aspectKey === a.key ? COLORS.accent + "26" : "transparent",
+              color: aspectKey === a.key ? COLORS.accent : COLORS.textMuted,
+              fontFamily: "'Noto Sans JP', sans-serif",
+              fontSize: 12,
+            }}
+          >
+            {a.label}
+          </button>
+        ))}
+      </div>
+
+      <div style={{ width: boxW, marginTop: 16, display: "flex", alignItems: "center", gap: 10 }}>
+        <span style={{ fontSize: 11, color: COLORS.textFaint }}>拡大</span>
+        <input type="range" min={1} max={3} step={0.01} value={zoom} onChange={(e) => setZoom(parseFloat(e.target.value))} style={{ flex: 1 }} />
+      </div>
+      <div style={{ fontSize: 11, color: COLORS.textFaint, marginTop: 10, fontFamily: "'Noto Sans JP', sans-serif" }}>ドラッグして位置を調整できます</div>
+    </div>
+  );
+}
+
+/* クロップ枠内のプレビュー描画(ImageBitmap/Image どちらも drawImage で描画できる) */
+function CropCanvas({ bitmap, boxW, boxH, dispW, dispH, offset }) {
+  const canvasRef = useRef(null);
+  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.width = boxW * dpr;
+    canvas.height = boxH * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, boxW, boxH);
+    const left = (boxW - dispW) / 2 + offset.x;
+    const top = (boxH - dispH) / 2 + offset.y;
+    ctx.drawImage(bitmap, left, top, dispW, dispH);
+  }, [bitmap, boxW, boxH, dispW, dispH, offset, dpr]);
+  return <canvas ref={canvasRef} style={{ position: "absolute", inset: 0, width: boxW, height: boxH, pointerEvents: "none" }} />;
+}
+
+/* ============================== 新規記録タブ ============================== */
+
+function NewEntryTab({ onSaved, notify }) {
+  const [date, setDate] = useState(todayISO());
+  const [memo, setMemo] = useState("");
+  const [selectedParts, setSelectedParts] = useState([]);
+  const [menuPhoto, setMenuPhoto] = useState(null);
+  const [partPhotos, setPartPhotos] = useState({});
+  const [saving, setSaving] = useState(false);
+  const [cropRequest, setCropRequest] = useState(null); // { file, target: 'menu' | { partKey, slot } }
+
+  const togglePart = (key) => {
+    setSelectedParts((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
+  };
+
+  const ensurePart = (key) => {
+    setPartPhotos((prev) => (prev[key] ? prev : { ...prev, [key]: { before: [], after: [] } }));
+  };
+
+  const addMenuPhoto = (file) => {
+    setCropRequest({ file, target: "menu", defaultAspect: "3:2" });
+  };
+
+  const addPartPhoto = (partKey, slot, file) => {
+    ensurePart(partKey);
+    setCropRequest({ file, target: { partKey, slot }, defaultAspect: "4:5" });
+  };
+
+  const handleCropConfirm = (dataURL) => {
+    const target = cropRequest.target;
+    if (target === "menu") {
+      setMenuPhoto(dataURL);
+    } else {
+      const { partKey, slot } = target;
+      setPartPhotos((prev) => {
+        const cur = prev[partKey] || { before: [], after: [] };
+        const arr = cur[slot] || [];
+        if (arr.length >= MAX_PHOTOS_PER_SLOT) return prev;
+        return { ...prev, [partKey]: { ...cur, [slot]: [...arr, dataURL] } };
+      });
+    }
+    setCropRequest(null);
+  };
+
+  const removePartPhoto = (partKey, slot, idx) => {
+    setPartPhotos((prev) => {
+      const cur = prev[partKey] || { before: [], after: [] };
+      const arr = [...(cur[slot] || [])];
+      arr.splice(idx, 1);
+      return { ...prev, [partKey]: { ...cur, [slot]: arr } };
+    });
+  };
+
+  const reset = () => {
+    setDate(todayISO());
+    setMemo("");
+    setSelectedParts([]);
+    setMenuPhoto(null);
+    setPartPhotos({});
+  };
+
+  const handleSave = async () => {
+    if (saving) return;
+    setSaving(true);
+    const entry = {
+      id: uid(),
+      date,
+      memo,
+      bodyParts: selectedParts,
+      menuPhoto: menuPhoto || null,
+      photos: Object.fromEntries(selectedParts.map((k) => [k, partPhotos[k] || { before: [], after: [] }])),
+      createdAt: Date.now(),
+    };
+    const ok = await persistEntry(entry);
+    notify(ok ? "記録を保存しました" : "記録を追加しました(ブラウザへの保存には失敗。念のため書き出しでバックアップしてください)", ok ? "info" : "error");
+    reset();
+    onSaved(entry);
+    setSaving(false);
+  };
+
+  const labelStyle = { fontSize: 11, color: COLORS.textFaint, fontFamily: "'Noto Sans JP', sans-serif", letterSpacing: 1.5, marginBottom: 8, textTransform: "uppercase" };
+
+  return (
+    <div style={{ padding: "4px 16px 100px" }}>
+      {/* 日付 */}
+      <div style={{ marginBottom: 22 }}>
+        <div style={labelStyle}>日付</div>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, background: COLORS.surface, border: `1px solid ${COLORS.line}`, borderRadius: 12, padding: "10px 14px" }}>
+          <Calendar size={16} color={COLORS.accent} />
+          <input
+            type="date"
+            value={date}
+            onChange={(e) => setDate(e.target.value)}
+            style={{ background: "transparent", border: "none", color: COLORS.text, fontFamily: "'Noto Sans JP', sans-serif", fontSize: 14, flex: 1, outline: "none" }}
+          />
+        </div>
+      </div>
+
+      {/* 部位 */}
+      <div style={{ marginBottom: 22 }}>
+        <div style={labelStyle}>部位(複数選択可)</div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+          {BODY_PARTS.map((p) => (
+            <PartChip key={p.key} part={p} selected={selectedParts.includes(p.key)} onClick={() => togglePart(p.key)} />
+          ))}
+        </div>
+      </div>
+
+      {/* メニュー写真 */}
+      <div style={{ marginBottom: 26 }}>
+        <div style={labelStyle}>ノートのメニュー写真</div>
+        <div style={{ display: "flex", gap: 8 }}>
+          {menuPhoto ? (
+            <div style={{ position: "relative", width: 84, height: 84 }}>
+              <img src={menuPhoto} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", borderRadius: 10, border: `1px solid ${COLORS.line}` }} />
+              <button
+                onClick={() => setMenuPhoto(null)}
+                style={{ position: "absolute", top: -6, right: -6, background: COLORS.danger, borderRadius: 999, width: 20, height: 20, border: "none", display: "flex", alignItems: "center", justifyContent: "center" }}
+              >
+                <X size={12} color="#fff" />
+              </button>
+            </div>
+          ) : (
+            <label
+              style={{
+                width: 84,
+                height: 84,
+                borderRadius: 10,
+                border: `1.5px dashed ${COLORS.accent}`,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                color: COLORS.accent,
+                cursor: "pointer",
+              }}
+            >
+              <Camera size={20} />
+              <input type="file" accept="image/*" style={{ display: "none" }} onChange={(e) => { if (e.target.files[0]) addMenuPhoto(e.target.files[0]); e.target.value = ""; }} />
+            </label>
+          )}
+        </div>
+      </div>
+
+      {/* 部位ごとのBefore/After */}
+      {selectedParts.length > 0 && (
+        <div style={{ marginBottom: 10 }}>
+          <div style={labelStyle}>Before / After 写真(各部位 最大{MAX_PHOTOS_PER_SLOT}枚)</div>
+          {selectedParts.map((key) => {
+            const part = PART_MAP[key];
+            const pp = partPhotos[key] || { before: [], after: [] };
+            return (
+              <div key={key} style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}`, borderRadius: 14, padding: 14, marginBottom: 12 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
+                  <span style={{ width: 9, height: 9, borderRadius: 999, background: part.color }} />
+                  <span style={{ fontFamily: "'Oswald', sans-serif", color: COLORS.text, fontSize: 15, letterSpacing: 0.5 }}>{part.label}</span>
+                </div>
+                <PhotoSlotRow
+                  label="BEFORE"
+                  photos={pp.before || []}
+                  onAdd={(f) => addPartPhoto(key, "before", f)}
+                  onRemove={(i) => removePartPhoto(key, "before", i)}
+                  accentColor={part.color}
+                />
+                <PhotoSlotRow
+                  label="AFTER"
+                  photos={pp.after || []}
+                  onAdd={(f) => addPartPhoto(key, "after", f)}
+                  onRemove={(i) => removePartPhoto(key, "after", i)}
+                  accentColor={part.color}
+                />
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* メモ */}
+      <div style={{ marginBottom: 26 }}>
+        <div style={labelStyle}>メモ(任意)</div>
+        <textarea
+          value={memo}
+          onChange={(e) => setMemo(e.target.value)}
+          rows={3}
+          placeholder="体調、重量、感触など"
+          style={{
+            width: "100%",
+            background: COLORS.surface,
+            border: `1px solid ${COLORS.line}`,
+            borderRadius: 12,
+            padding: "10px 14px",
+            color: COLORS.text,
+            fontFamily: "'Noto Sans JP', sans-serif",
+            fontSize: 13,
+            resize: "none",
+            outline: "none",
+          }}
+        />
+      </div>
+
+      <button
+        onClick={handleSave}
+        disabled={saving}
+        style={{
+          width: "100%",
+          padding: "14px 0",
+          borderRadius: 14,
+          border: "none",
+          background: COLORS.accent,
+          color: "#171310",
+          fontFamily: "'Oswald', sans-serif",
+          fontWeight: 600,
+          fontSize: 16,
+          letterSpacing: 1,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 8,
+          opacity: saving ? 0.6 : 1,
+        }}
+      >
+        {saving ? <Loader2 size={18} className="tl-spin" /> : <Check size={18} />}
+        {saving ? "保存中…" : "記録を保存"}
+      </button>
+
+      {cropRequest && (
+        <CropModal
+          file={cropRequest.file}
+          defaultAspectKey={cropRequest.defaultAspect}
+          onCancel={() => setCropRequest(null)}
+          onConfirm={handleCropConfirm}
+        />
+      )}
+    </div>
+  );
+}
+
+/* ============================== 詳細モーダル ============================== */
+
+function EntryDetailModal({ entry, onClose, onDelete }) {
+  const [confirming, setConfirming] = useState(false);
+  const [zoom, setZoom] = useState(null);
+
+  return (
+    <div style={{ position: "fixed", inset: 0, background: COLORS.bg, zIndex: 150, overflowY: "auto" }}>
+      <div style={{ position: "sticky", top: 0, background: COLORS.bg, borderBottom: `1px solid ${COLORS.line}`, padding: "14px 16px", display: "flex", alignItems: "center", justifyContent: "space-between", zIndex: 5 }}>
+        <button onClick={onClose} style={{ background: "transparent", border: "none", color: COLORS.text, display: "flex", alignItems: "center", gap: 4 }}>
+          <ChevronLeft size={20} /> <span style={{ fontFamily: "'Noto Sans JP', sans-serif", fontSize: 14 }}>戻る</span>
+        </button>
+        <button onClick={() => setConfirming(true)} style={{ background: "transparent", border: "none", color: COLORS.danger }}>
+          <Trash2 size={18} />
+        </button>
+      </div>
+
+      <div style={{ padding: "18px 16px 60px" }}>
+        <div style={{ fontFamily: "'Oswald', sans-serif", fontSize: 20, color: COLORS.text, marginBottom: 4 }}>{formatDateJP(entry.date)}</div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 18 }}>
+          {entry.bodyParts.map((k) => (
+            <PartChip key={k} part={PART_MAP[k]} selected small />
+          ))}
+        </div>
+
+        {entry.menuPhoto && (
+          <div style={{ marginBottom: 22 }}>
+            <div style={{ fontSize: 11, color: COLORS.textFaint, letterSpacing: 1.5, marginBottom: 8 }}>MENU</div>
+            <PhotoThumb src={entry.menuPhoto} size={140} onClick={() => setZoom(entry.menuPhoto)} />
+          </div>
+        )}
+
+        {entry.bodyParts.map((key) => {
+          const part = PART_MAP[key];
+          const pp = (entry.photos && entry.photos[key]) || { before: [], after: [] };
+          if ((pp.before || []).length === 0 && (pp.after || []).length === 0) return null;
+          return (
+            <div key={key} style={{ marginBottom: 20 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
+                <span style={{ width: 9, height: 9, borderRadius: 999, background: part.color }} />
+                <span style={{ fontFamily: "'Oswald', sans-serif", color: COLORS.text, fontSize: 15 }}>{part.label}</span>
+              </div>
+              {(pp.before || []).length > 0 && (
+                <div style={{ marginBottom: 8 }}>
+                  <div style={{ fontSize: 10, color: COLORS.textFaint, letterSpacing: 1.5, marginBottom: 6 }}>BEFORE</div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    {pp.before.map((src, i) => (
+                      <PhotoThumb key={i} src={src} size={84} borderColor={part.color} onClick={() => setZoom(src)} />
+                    ))}
+                  </div>
+                </div>
+              )}
+              {(pp.after || []).length > 0 && (
+                <div>
+                  <div style={{ fontSize: 10, color: COLORS.textFaint, letterSpacing: 1.5, marginBottom: 6 }}>AFTER</div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    {pp.after.map((src, i) => (
+                      <PhotoThumb key={i} src={src} size={84} borderColor={part.color} onClick={() => setZoom(src)} />
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {entry.memo && (
+          <div style={{ marginTop: 10, background: COLORS.surface, border: `1px solid ${COLORS.line}`, borderRadius: 12, padding: 14, color: COLORS.textMuted, fontFamily: "'Noto Sans JP', sans-serif", fontSize: 13, lineHeight: 1.7 }}>
+            {entry.memo}
+          </div>
+        )}
+      </div>
+
+      {zoom && (
+        <div onClick={() => setZoom(null)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.9)", zIndex: 300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+          <ZoomImage src={zoom} />
+        </div>
+      )}
+
+      {confirming && (
+        <ConfirmDialog
+          title="記録を削除しますか?"
+          message="この記録と紐づく写真はすべて削除されます。この操作は取り消せません。"
+          onCancel={() => setConfirming(false)}
+          onConfirm={async () => {
+            await onDelete(entry);
+            setConfirming(false);
+            onClose();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function ZoomImage({ src }) {
+  if (!src) return <ImageOff size={28} color={COLORS.textFaint} />;
+  return <img src={src} alt="" style={{ maxWidth: "100%", maxHeight: "100%", borderRadius: 10 }} />;
+}
+
+/* ============================== 一覧タブ ============================== */
+
+function EntryCard({ entry, onOpen }) {
+  return (
+    <div
+      onClick={() => onOpen(entry)}
+      style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}`, borderRadius: 14, padding: 14, marginBottom: 10, cursor: "pointer", display: "flex", gap: 12 }}
+    >
+      {entry.menuPhoto ? <PhotoThumb src={entry.menuPhoto} size={58} /> : <div style={{ width: 58, height: 58, borderRadius: 10, background: COLORS.surfaceAlt, flexShrink: 0 }} />}
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontFamily: "'Oswald', sans-serif", fontSize: 15, color: COLORS.text, marginBottom: 6 }}>{formatDateJP(entry.date)}</div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+          {entry.bodyParts.map((k) => (
+            <span key={k} style={{ fontSize: 11, color: PART_MAP[k].color, background: PART_MAP[k].color + "22", padding: "2px 8px", borderRadius: 999, fontFamily: "'Noto Sans JP', sans-serif" }}>
+              {PART_MAP[k].label}
+            </span>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ListTab({ entries, onOpen }) {
+  const total = entries.length;
+  const weekStart = new Date();
+  weekStart.setDate(weekStart.getDate() - 6);
+  const thisWeek = entries.filter((e) => new Date(e.date) >= new Date(weekStart.toDateString())).length;
+
+  return (
+    <div style={{ padding: "4px 16px 90px" }}>
+      <div style={{ display: "flex", gap: 10, marginBottom: 18 }}>
+        <div style={{ flex: 1, background: COLORS.surface, border: `1px solid ${COLORS.line}`, borderRadius: 14, padding: "12px 16px" }}>
+          <div style={{ fontFamily: "'Oswald', sans-serif", fontSize: 24, color: COLORS.accent }}>{total}</div>
+          <div style={{ fontSize: 11, color: COLORS.textFaint, letterSpacing: 1 }}>総記録数</div>
+        </div>
+        <div style={{ flex: 1, background: COLORS.surface, border: `1px solid ${COLORS.line}`, borderRadius: 14, padding: "12px 16px" }}>
+          <div style={{ fontFamily: "'Oswald', sans-serif", fontSize: 24, color: COLORS.accent }}>{thisWeek}</div>
+          <div style={{ fontSize: 11, color: COLORS.textFaint, letterSpacing: 1 }}>今週の記録</div>
+        </div>
+      </div>
+
+      {entries.length === 0 ? (
+        <div style={{ textAlign: "center", color: COLORS.textFaint, fontFamily: "'Noto Sans JP', sans-serif", fontSize: 13, marginTop: 60 }}>
+          まだ記録がありません。
+          <br />
+          右下の + から最初の記録を追加しましょう。
+        </div>
+      ) : (
+        entries.map((e) => <EntryCard key={e.id} entry={e} onOpen={onOpen} />)
+      )}
+    </div>
+  );
+}
+
+/* ============================== 部位別タブ ============================== */
+
+function ByPartTab({ entries, onOpen }) {
+  const [active, setActive] = useState(BODY_PARTS[0].key);
+  const filtered = entries.filter((e) => e.bodyParts.includes(active));
+
+  return (
+    <div style={{ padding: "4px 0 90px" }}>
+      <div style={{ display: "flex", gap: 8, overflowX: "auto", padding: "0 16px 16px", WebkitOverflowScrolling: "touch" }}>
+        {BODY_PARTS.map((p) => (
+          <PartChip key={p.key} part={p} selected={active === p.key} onClick={() => setActive(p.key)} />
+        ))}
+      </div>
+      <div style={{ padding: "0 16px" }}>
+        {filtered.length === 0 ? (
+          <div style={{ textAlign: "center", color: COLORS.textFaint, fontFamily: "'Noto Sans JP', sans-serif", fontSize: 13, marginTop: 40 }}>
+            「{PART_MAP[active].label}」の記録がまだありません。
+          </div>
+        ) : (
+          filtered.map((entry) => {
+            const pp = (entry.photos && entry.photos[active]) || { before: [], after: [] };
+            return (
+              <div key={entry.id} onClick={() => onOpen(entry)} style={{ marginBottom: 16, background: COLORS.surface, border: `1px solid ${COLORS.line}`, borderRadius: 14, padding: 14, cursor: "pointer" }}>
+                <div style={{ fontFamily: "'Oswald', sans-serif", fontSize: 14, color: COLORS.textMuted, marginBottom: 8 }}>{formatDateShort(entry.date)}</div>
+                <div style={{ display: "flex", gap: 14 }}>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: 10, color: COLORS.textFaint, letterSpacing: 1, marginBottom: 6 }}>BEFORE</div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      {(pp.before || []).length ? pp.before.map((src, i) => <PhotoThumb key={i} src={src} size={56} borderColor={PART_MAP[active].color} />) : <span style={{ color: COLORS.textFaint, fontSize: 11 }}>―</span>}
+                    </div>
+                  </div>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: 10, color: COLORS.textFaint, letterSpacing: 1, marginBottom: 6 }}>AFTER</div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      {(pp.after || []).length ? pp.after.map((src, i) => <PhotoThumb key={i} src={src} size={56} borderColor={PART_MAP[active].color} />) : <span style={{ color: COLORS.textFaint, fontSize: 11 }}>―</span>}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ============================== エクスポート/インポート ============================== */
+
+async function exportBackup(entries, notify) {
+  try {
+    const payload = { version: 2, exportedAt: new Date().toISOString(), entries };
+    const blob = new Blob([JSON.stringify(payload)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `training-log-backup-${todayISO()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    notify("バックアップを書き出しました");
+  } catch (e) {
+    console.error("export failed:", e);
+    notify("書き出しに失敗しました", "error");
+  }
+}
+
+async function importBackup(file, notify, reload, setEntries) {
+  try {
+    const text = await file.text();
+    const payload = JSON.parse(text);
+    if (!payload.entries) throw new Error("invalid file");
+    let persistFailCount = 0;
+    for (const entry of payload.entries) {
+      const ok = await persistEntry(entry);
+      if (!ok) persistFailCount++;
+    }
+    if (hasStorage()) {
+      await reload();
+    } else {
+      // ブラウザ保存が使えない環境では、読み込んだ内容をその場でだけ反映する
+      setEntries((prev) => {
+        const byId = new Map(prev.map((e) => [e.id, e]));
+        payload.entries.forEach((e) => byId.set(e.id, e));
+        return Array.from(byId.values()).sort((a, b) => (b.date + b.createdAt).localeCompare(a.date + a.createdAt));
+      });
+    }
+    notify(persistFailCount > 0 ? "読み込みました(一部はブラウザへの保存に失敗)" : "バックアップを読み込みました");
+  } catch (e) {
+    console.error("import failed:", e);
+    notify("読み込みに失敗しました。ファイルを確認してください", "error");
+  }
+}
+
+
+/* ============================== メインアプリ ============================== */
+
+function App() {
+  useFonts();
+  const [tab, setTab] = useState("list");
+  const [entries, setEntries] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [openEntry, setOpenEntry] = useState(null);
+  const [toasts, setToasts] = useState([]);
+  const importRef = useRef(null);
+
+  const notify = useCallback((msg, type = "info") => {
+    const id = uid();
+    setToasts((t) => [...t, { id, msg, type }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 2600);
+  }, []);
+
+  const reload = useCallback(async () => {
+    setLoading(true);
+    try {
+      const list = await loadAllEntries();
+      setEntries(list);
+    } catch (e) {
+      notify("記録の読み込みに失敗しました", "error");
+    } finally {
+      setLoading(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    reload();
+  }, [reload]);
+
+  const handleDelete = async (entry) => {
+    const ok = await persistDeleteEntry(entry.id);
+    setEntries((prev) => prev.filter((e) => e.id !== entry.id));
+    notify(ok ? "削除しました" : "削除しました(ブラウザ側の削除には失敗しました)", ok ? "info" : "error");
+  };
+
+  const tabBtn = (key, Icon, label) => (
+    <button
+      onClick={() => setTab(key)}
+      style={{
+        flex: 1,
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        gap: 4,
+        padding: "10px 0",
+        background: "transparent",
+        border: "none",
+        color: tab === key ? COLORS.accent : COLORS.textFaint,
+      }}
+    >
+      <Icon size={19} />
+      <span style={{ fontSize: 10, fontFamily: "'Noto Sans JP', sans-serif", letterSpacing: 0.5 }}>{label}</span>
+    </button>
+  );
+
+  return (
+    <div style={{ minHeight: "100vh", background: COLORS.bg, color: COLORS.text, fontFamily: "'Noto Sans JP', sans-serif" }}>
+      <style>{`
+        @keyframes tlspin { to { transform: rotate(360deg); } }
+        .tl-spin { animation: tlspin 1s linear infinite; }
+        input[type="date"]::-webkit-calendar-picker-indicator { filter: invert(0.7); }
+        * { box-sizing: border-box; }
+      `}</style>
+
+      <Toast toasts={toasts} />
+
+      {/* ヘッダー */}
+      <div style={{ position: "sticky", top: 0, zIndex: 10, background: COLORS.bg, borderBottom: `1px solid ${COLORS.line}`, padding: "16px 16px 12px", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        <div>
+          <div style={{ fontFamily: "'Oswald', sans-serif", fontSize: 21, letterSpacing: 2, color: COLORS.text }}>TRAINING LOG</div>
+          <div style={{ fontSize: 11, color: COLORS.textFaint }}>筋トレ記録</div>
+        </div>
+        <div style={{ display: "flex", gap: 6 }}>
+          <button onClick={() => exportBackup(entries, notify)} title="バックアップを書き出す" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}`, borderRadius: 10, width: 36, height: 36, display: "flex", alignItems: "center", justifyContent: "center", color: COLORS.textMuted }}>
+            <Download size={16} />
+          </button>
+          <button onClick={() => importRef.current && importRef.current.click()} title="バックアップを読み込む" style={{ background: COLORS.surface, border: `1px solid ${COLORS.line}`, borderRadius: 10, width: 36, height: 36, display: "flex", alignItems: "center", justifyContent: "center", color: COLORS.textMuted }}>
+            <Upload size={16} />
+          </button>
+          <input ref={importRef} type="file" accept="application/json" style={{ display: "none" }} onChange={(e) => { if (e.target.files[0]) importBackup(e.target.files[0], notify, reload, setEntries); e.target.value = ""; }} />
+        </div>
+      </div>
+
+      {/* コンテンツ */}
+      <div style={{ paddingTop: 14 }}>
+        {loading ? (
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", marginTop: 80, color: COLORS.textFaint }}>
+            <Loader2 size={22} className="tl-spin" />
+            <div style={{ fontSize: 12, marginTop: 8 }}>読み込み中…</div>
+          </div>
+        ) : tab === "list" ? (
+          <ListTab entries={entries} onOpen={setOpenEntry} />
+        ) : tab === "byPart" ? (
+          <ByPartTab entries={entries} onOpen={setOpenEntry} />
+        ) : (
+          <NewEntryTab
+            notify={notify}
+            onSaved={(entry) => {
+              setEntries((prev) => [entry, ...prev].sort((a, b) => (b.date + b.createdAt).localeCompare(a.date + a.createdAt)));
+              setTab("list");
+            }}
+          />
+        )}
+      </div>
+
+      {/* タブバー */}
+      <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: COLORS.bgSoft, borderTop: `1px solid ${COLORS.line}`, display: "flex", paddingBottom: "env(safe-area-inset-bottom)" }}>
+        {tabBtn("list", List, "一覧")}
+        {tabBtn("byPart", LayoutGrid, "部位別")}
+        {tabBtn("new", PlusCircle, "記録する")}
+      </div>
+
+      {openEntry && <EntryDetailModal entry={openEntry} onClose={() => setOpenEntry(null)} onDelete={handleDelete} />}
+    </div>
+  );
+}
+
+/* ============================== ロック画面 ==============================
+   パスワードはハッシュ(SHA-256)で埋め込み、平文はソースに残さない。
+   一度正しく入力すると localStorage に解除フラグを保存し、以後は
+   このブラウザでは自動的にロック解除された状態になる。
+================================================================================ */
+
+const LOCK_HASH = "92d83a3d4715a507e0f15cfb7894cc12099aabf07efcb100bf5215a9c2ebb783";
+const LOCK_KEY = "training-log:unlocked";
+
+async function sha256Hex(text) {
+  const enc = new TextEncoder().encode(text);
+  const buf = await crypto.subtle.digest("SHA-256", enc);
+  return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function Gate() {
+  const [unlocked, setUnlocked] = useState(() => {
+    try {
+      return window.localStorage.getItem(LOCK_KEY) === "1";
+    } catch (e) {
+      return false;
+    }
+  });
+  const [pw, setPw] = useState("");
+  const [err, setErr] = useState(false);
+  const [checking, setChecking] = useState(false);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setChecking(true);
+    const hash = await sha256Hex(pw);
+    setChecking(false);
+    if (hash === LOCK_HASH) {
+      try {
+        window.localStorage.setItem(LOCK_KEY, "1");
+      } catch (e) {}
+      setUnlocked(true);
+    } else {
+      setErr(true);
+      setPw("");
+    }
+  };
+
+  if (unlocked) return <App />;
+
+  return (
+    <div
+      style={{
+        minHeight: "100vh",
+        background: "#17140F",
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: 24,
+        fontFamily: "sans-serif",
+      }}
+    >
+      <div style={{ color: "#EEE7D9", fontSize: 15, marginBottom: 16 }}>パスワードを入力</div>
+      <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", alignItems: "center", width: "100%", maxWidth: 280 }}>
+        <input
+          type="password"
+          autoFocus
+          autoCapitalize="none"
+          autoCorrect="off"
+          value={pw}
+          onChange={(e) => {
+            setPw(e.target.value);
+            setErr(false);
+          }}
+          style={{
+            width: "100%",
+            boxSizing: "border-box",
+            padding: "12px 14px",
+            borderRadius: 10,
+            border: `1px solid ${err ? "#B2483A" : "#3A342A"}`,
+            background: "#26221B",
+            color: "#EEE7D9",
+            fontSize: 16,
+            outline: "none",
+            textAlign: "center",
+          }}
+        />
+        {err && <div style={{ color: "#B2483A", fontSize: 12, marginTop: 8 }}>パスワードが違います</div>}
+        <button
+          type="submit"
+          disabled={checking || pw.length === 0}
+          style={{
+            marginTop: 14,
+            width: "100%",
+            padding: "12px 14px",
+            borderRadius: 10,
+            border: "none",
+            background: "#C08A4E",
+            color: "#17140F",
+            fontSize: 15,
+            fontWeight: 600,
+          }}
+        >
+          {checking ? "確認中…" : "開く"}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+createRoot(document.getElementById("root")).render(<Gate />);
+</script>
+</body>
+</html>
